@@ -81,7 +81,7 @@ Support links use the SAC Deputy General Secretary address already published in 
 3. Apply the Nexus extension, install the private data file, and set the environment above. Check the data checksum. Confirm one process or implement a shared session store before proceeding.
 4. Restart only Nexus with the updated environment. The current proxy should already forward `/nexus/api/*` to the backend's `/api/*`; verify the new `/day-scholars` endpoints pass through it. Verify an unauthenticated `GET /nexus/api/day-scholars/me` returns 401 JSON with `Cache-Control: no-store`, not HTML.
 5. Deploy the rebuilt main-site `dist` and root `index.html` together. Live inspection confirmed Apache serves `/var/www/sac/https/html/dist` as its document root. Vite therefore uses its normal `/assets/` URLs for entry scripts, lazy chunks, and CSS. Copy the built index into that document root without a `sed` rewrite. Replace only the main site `assets/`, `index.html`, and `.htaccess` inside it. Preserve `nexus/`, `MoveIITD/`, and `GateEntry/`; never replace the whole document root. Do not copy the repository, private data, or the `work` directory into the web root.
-6. Clean obsolete main-site assets from the public build directory, rather than merely overlaying files. In particular the previous `DayScholars-B8Ni9esb.js` contains the full list and must no longer be served. Audit any `/assets/` aliases or duplicate static roots too. Use a scoped, verified replacement of the main-site `dist` only; never delete the parent web root containing the other portals. Invalidate any external cache for the old data bundle if applicable.
+6. Clean obsolete main-site assets from the public build directory, rather than merely overlaying files. In particular the previous `DayScholars-B8Ni9esb.js` contains the full list and must no longer be served. Audit any `/assets/` aliases or duplicate static roots too. Replace only the main-site `assets/` directory and entry files inside the document root. The document root itself contains the other portals and must never be replaced or deleted. Public static directories need mode 0755 and files 0644; keep private data directories 0700 and records 0600. Invalidate any external cache for the old data bundle if applicable.
 7. Test the real flow on the SAC URL with an IITD student account: sign in, verify the expected entry/hostel, reload, sign out, verify access is denied afterward, and check a second account sees only its own record. Check existing Nexus authority/complaint login and MoveIITD navigation. Verify old data-containing assets return 404/410 (not the list).
 
 Do not declare real IITD sign-in verified until step 7 passes. If rollback is needed, preserve the private access requirement: use a maintenance screen for Day Scholars rather than restoring the old public directory listing. Other site functionality can be restored independently.
@@ -97,3 +97,20 @@ Do not declare real IITD sign-in verified until step 7 passes. If rollback is ne
 - Nexus callback/routes/OAuth source hashes exactly match prepared base commit `94e1c6f`.
 - Use `backend/private/day-scholars.json` (not inside the document root), mode 0600, directory 0700.
 - No Apache proxy change is required: Nexus handles its API routing already.
+
+## Deployed release
+
+Deployed to the Badal VM on 2 December 2026:
+
+- Main-site application release: `87c84acd72dabc389bfb4cf5b1580a7ba62a6164`.
+- Nexus extension: `83367cf11418f438d43ea8c1aee5d860c095f5bb` on `deploy/sqlite`.
+- Main `master` was fast-forwarded to `deploy/csc-upload`; both branches are kept aligned.
+- Private data installed at `/var/www/sac/https/nexus-backend/private/day-scholars.json` with 0700 parent/0600 file permissions; the existing environment and credentials were preserved.
+- Backups and retired assets are outside the document root at `/var/www/sac/https/.day-scholars-release-20261202` (0700).
+- Nexus restarted through its existing PM2 process; health check passed.
+- All 127 production build files were verified by SHA-256. Nexus, MoveIITD and GateEntry entry files were preserved byte-for-byte.
+- Public homepage and Day Scholars return the current build; the three existing portals return 200; unauthenticated personal-record access returns 401 with no-store.
+- The three previously deployed data-bearing Day Scholars bundles now return 404.
+- OAuth start returns the IITD authorization handoff and a Secure, HttpOnly browser-binding cookie.
+- The 16 local tests passed. An additional smoke test on the server's Node 18 runtime verified synthetic login, own-record selection, replay rejection, logout revocation and all 5,127 data rows using installed production dependencies.
+- Real student sign-in and confirmation of the displayed hostel remain for the user to test.
