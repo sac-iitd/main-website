@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "verify:day-scholars": "node scripts/verify-day-scholars.mjs",
+    "test:day-scholars": "node scripts/test-day-scholars.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.542.0",

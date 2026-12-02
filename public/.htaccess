@@ -8,5 +8,10 @@ Redirect 301 /contact.html /contact
 Redirect 301 /about.html /about
 # SPA fallback — send all non-file requests to index.html
 RewriteEngine On
+# Removed or missing asset URLs must not fall back to the SPA.
 RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^assets/ - [R=404,END]
+
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule ^ index.html [QSA,L]

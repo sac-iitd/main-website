@@ -21,3 +21,10 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local integration checkout, QA artifacts, and private student records
+work/
+private-data/
+.env
+.env.*
+!.env.example

@@ -130,8 +130,10 @@ function Navbar() {
           </button> 
           */}
           <button
-            className="md:hidden ml-2 text-current text-[white] "
-            aria-label="Open menu"
+            className="md:hidden ml-2 p-2 text-white"
+            aria-label={menuOpen ? "Close menu" : "Open menu"}
+            aria-expanded={menuOpen}
+            aria-controls="sac-mobile-menu"
             onClick={() => setMenuOpen(!menuOpen)}
           >
             {menuOpen ? <X size={24} /> : <Menu size={24} />}
@@ -140,6 +142,8 @@ function Navbar() {
       </div>
       
       <div
+        id="sac-mobile-menu"
+        inert={menuOpen ? undefined : ""}
         className={`md:hidden overflow-hidden  rounded transition-all duration-300 ease-in-out
         ${menuOpen ? "max-h-[40rem] opacity-100" : "max-h-0 opacity-0"}
         bg-[var(--card-bg)] shadow-md`}

@@ -1,0 +1,854 @@
+diff --git a/.gitignore b/.gitignore
+index 872d5f6..d2bb8f6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -141,3 +141,6 @@ dist
+ vite.config.js.timestamp-*
+ vite.config.ts.timestamp-*
+ .vite/
++
++# Day Scholars allocation data is server-only; never commit student records.
++backend/private/
+diff --git a/backend/src/controllers/auth.controller.js b/backend/src/controllers/auth.controller.js
+index b2e0539..2c55ae2 100644
+--- a/backend/src/controllers/auth.controller.js
++++ b/backend/src/controllers/auth.controller.js
+@@ -1,3 +1,4 @@
++const dayScholars = require("../day-scholars");
+ const authService = require("../services/auth.service");
+ const passwordResetService = require("../services/password-reset.service");
+ const iitdOAuth = require("../services/iitd-oauth.service");
+@@ -89,6 +90,7 @@ function escapeHtml(value) {
+ 
+ function startIitdOAuth(req, res, next) {
+   try {
++    if (req.query.purpose === "day-scholars") return dayScholars.startLogin(req, res);
+     iitdOAuth.assertConfigured();
+     const purpose = req.query.purpose === "complaint" ? "complaint" : "login";
+     const returnTo = iitdOAuth.safeReturnTo(
+@@ -130,11 +132,16 @@ async function iitdOAuthCallback(req, res) {
+   try {
+     iitdOAuth.assertConfigured();
+     const { code, state } = req.query;
+-    if (!code || !state) {
++    if (!state || typeof state !== "string" || state.length > 4096) {
++      if (dayScholars.hasPendingLogin(req)) return dayScholars.failLogin(req, res, "expired");
+       return fail("error");
+     }
+ 
+     const parsedState = iitdOAuth.readState(state);
++    if (parsedState.purpose === "day-scholars") {
++      return await dayScholars.completeLogin(req, res, parsedState);
++    }
++    if (!code) return fail("error");
+     const profile = await iitdOAuth.exchangeCode(code);
+ 
+     if (parsedState.purpose === "complaint") {
+@@ -154,6 +161,7 @@ async function iitdOAuthCallback(req, res) {
+     const dest = user.isSuperAdmin ? "/super-admin" : "/";
+     return res.redirect(iitdOAuth.frontendUrl(dest));
+   } catch (err) {
++    if (dayScholars.hasPendingLogin(req)) return dayScholars.failLogin(req, res, "expired");
+     console.error("IITD OAuth callback failed:", err.message);
+     return fail("error");
+   }
+diff --git a/backend/src/day-scholars/callback.spec.js b/backend/src/day-scholars/callback.spec.js
+new file mode 100644
+index 0000000..2d49b18
+--- /dev/null
++++ b/backend/src/day-scholars/callback.spec.js
+@@ -0,0 +1,112 @@
++const express = require("express");
++const cookieParser = require("cookie-parser");
++const request = require("supertest");
++
++jest.mock("../services/iitd-oauth.service", () => {
++  const jwt = require("jsonwebtoken");
++  const secret = "synthetic-test-signing-key-only";
++  return {
++    assertConfigured: jest.fn(),
++    signState: (payload) => jwt.sign(payload, secret, { expiresIn: "10m" }),
++    readState: (state) => jwt.verify(state, secret),
++    safeReturnTo: (value, fallback) => value || fallback,
++    buildAuthorizeUrl: (state) =>
++      `https://oauth2.iitd.ac.in/authorize.php?state=${state}`,
++    frontendUrl: (p) => `https://sac.iitd.ac.in/nexus${p}`,
++    exchangeCode: jest.fn(async () => ({
++      userId: "cs1260001",
++      name: "Synthetic Student",
++    })),
++    signComplaintIdentity: () => "synthetic-complaint-identity",
++    findAuthorityUser: jest.fn(async () => ({
++      id: "authority-1",
++      isSuperAdmin: false,
++    })),
++    hasPortalAccess: () => true,
++  };
++});
++jest.mock("../services/auth.service", () => ({
++  loginWithUserId: jest.fn(async () => ({
++    token: "synthetic-authority-token",
++  })),
++}));
++jest.mock("../services/password-reset.service", () => ({}));
++jest.mock("../validators/auth.validator", () => ({}));
++const controller = require("../controllers/auth.controller");
++const app = express();
++app.use(cookieParser());
++app.get("/start", controller.startIitdOAuth);
++app.get("/callback", controller.iitdOAuthCallback);
++const stateFrom = (response) =>
++  decodeURIComponent(response.text.match(/state=([^"<\\]+)/)[1]);
++function flowCookie(response) {
++  return response.headers["set-cookie"]
++    .find((c) => c.startsWith("sac_ds_oauth="))
++    .split(";")[0];
++}
++
++test("existing callback dispatches Day Scholars without authority/complaint cookies", async () => {
++  const start = await request(app).get(
++    "/start?purpose=day-scholars&returnTo=https://attacker.example",
++  );
++  const result = await request(app)
++    .get("/callback")
++    .query({ state: stateFrom(start), code: "valid" })
++    .set("Cookie", flowCookie(start));
++  expect(result.status).toBe(303);
++  expect(result.headers.location).toBe("https://sac.iitd.ac.in/day-scholars");
++  expect(
++    result.headers["set-cookie"].some((c) => c.startsWith("sac_ds_session=")),
++  ).toBe(true);
++  expect(
++    result.headers["set-cookie"].some(
++      (c) => c.startsWith("token=") || c.startsWith("iitd_identity="),
++    ),
++  ).toBe(false);
++});
++test("existing authority login establishes its original portal session", async () => {
++  const start = await request(app).get("/start");
++  const result = await request(app)
++    .get("/callback")
++    .query({ state: stateFrom(start), code: "valid" });
++  expect(result.status).toBe(302);
++  expect(result.headers.location).toBe("https://sac.iitd.ac.in/nexus/");
++  expect(result.headers["set-cookie"].some((c) => c.startsWith("token="))).toBe(
++    true,
++  );
++  expect(
++    result.headers["set-cookie"].some((c) => c.startsWith("sac_ds_session=")),
++  ).toBe(false);
++});
++test("existing public complaint flow establishes its original identity", async () => {
++  const start = await request(app).get("/start?purpose=complaint");
++  const result = await request(app)
++    .get("/callback")
++    .query({ state: stateFrom(start), code: "valid" });
++  expect(result.status).toBe(302);
++  expect(result.headers.location).toBe(
++    "https://sac.iitd.ac.in/nexus/public-pending",
++  );
++  expect(
++    result.headers["set-cookie"].some((c) => c.startsWith("iitd_identity=")),
++  ).toBe(true);
++});
++test("invalid signed state with a pending Day Scholars flow returns safely", async () => {
++  const start = await request(app).get("/start?purpose=day-scholars");
++  const result = await request(app)
++    .get("/callback?state=tampered&code=valid")
++    .set("Cookie", flowCookie(start));
++  expect(result.headers.location).toBe(
++    "https://sac.iitd.ac.in/day-scholars?login=expired",
++  );
++});
++test("Day Scholars cancellation is handled before requiring an authorization code", async () => {
++  const start = await request(app).get("/start?purpose=day-scholars");
++  const result = await request(app)
++    .get("/callback")
++    .query({ state: stateFrom(start), error: "access_denied" })
++    .set("Cookie", flowCookie(start));
++  expect(result.headers.location).toBe(
++    "https://sac.iitd.ac.in/day-scholars?login=cancelled",
++  );
++});
+diff --git a/backend/src/day-scholars/index.js b/backend/src/day-scholars/index.js
+new file mode 100644
+index 0000000..4c9c40c
+--- /dev/null
++++ b/backend/src/day-scholars/index.js
+@@ -0,0 +1,3 @@
++const { createPortal } = require("./portal");
++const oauth = require("../services/iitd-oauth.service");
++module.exports = createPortal({ oauth });
+diff --git a/backend/src/day-scholars/portal.js b/backend/src/day-scholars/portal.js
+new file mode 100644
+index 0000000..b9eb128
+--- /dev/null
++++ b/backend/src/day-scholars/portal.js
+@@ -0,0 +1,199 @@
++const { randomBytes, createHash, timingSafeEqual } = require("node:crypto");
++const { createRecordStore } = require("./records");
++
++const SESSION_COOKIE = "sac_ds_session";
++const FLOW_COOKIE = "sac_ds_oauth";
++const API_PATH = "/nexus/api/day-scholars";
++const FLOW_PATH = "/nexus/api/auth/iitd";
++const SESSION_MS = 4 * 60 * 60 * 1000;
++const FLOW_MS = 10 * 60 * 1000;
++const digest = (value) =>
++  createHash("sha256").update(String(value)).digest("hex");
++const randomToken = () => randomBytes(32).toString("hex");
++const isToken = (value) =>
++  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
++
++function createPortal({
++  oauth,
++  production = process.env.NODE_ENV === "production",
++  siteUrl = process.env.DAYSCHOLARS_SITE_URL || "https://sac.iitd.ac.in",
++  records = createRecordStore(),
++  now = Date.now,
++} = {}) {
++  const site = new URL(siteUrl);
++  if (
++    site.pathname !== "/" ||
++    site.search ||
++    site.hash ||
++    site.username ||
++    site.password ||
++    (production && site.protocol !== "https:") ||
++    !["https:", "http:"].includes(site.protocol)
++  ) {
++    throw new Error(
++      "DAYSCHOLARS_SITE_URL must be a site origin (HTTPS in production)",
++    );
++  }
++  const page = new URL("/day-scholars", site).href;
++  // Single-process store: restarting Nexus signs Day Scholars users out safely.
++  // Use a shared store before deploying Nexus with multiple workers/instances.
++  const sessions = new Map();
++  const pending = new Map();
++  const options = (path, maxAge) => ({
++    httpOnly: true,
++    secure: production,
++    sameSite: "lax",
++    path,
++    ...(maxAge ? { maxAge } : {}),
++  });
++  function prune(store) {
++    for (const [key, value] of store)
++      if (value.expiresAt <= now()) store.delete(key);
++  }
++  function headers(res) {
++    res.setHeader("Cache-Control", "no-store, private");
++    res.setHeader("Pragma", "no-cache");
++    res.setHeader("Vary", "Cookie");
++    res.setHeader("X-Content-Type-Options", "nosniff");
++  }
++  function failLogin(req, res, reason = "failed") {
++    headers(res);
++    const token = req.cookies?.[FLOW_COOKIE];
++    if (isToken(token)) pending.delete(digest(token));
++    res.clearCookie(FLOW_COOKIE, options(FLOW_PATH));
++    return res.redirect(303, `${page}?login=${reason}`);
++  }
++  function hasPendingLogin(req) {
++    return Boolean(req.cookies?.[FLOW_COOKIE]);
++  }
++  function startLogin(req, res) {
++    headers(res);
++    oauth.assertConfigured();
++    prune(pending);
++    if (pending.size >= 10000)
++      return res
++        .status(503)
++        .json({ message: "Sign-in is busy. Please try again shortly." });
++    const old = req.cookies?.[FLOW_COOKIE];
++    if (isToken(old)) pending.delete(digest(old));
++    const token = randomToken();
++    const flowId = digest(token);
++    pending.set(flowId, { expiresAt: now() + FLOW_MS });
++    const state = oauth.signState({ purpose: "day-scholars", flowId });
++    const authorizeUrl = oauth.buildAuthorizeUrl(state);
++    res.cookie(FLOW_COOKIE, token, options(FLOW_PATH, FLOW_MS));
++    // Same origin interstitial preserves IITD's registered Server URI referrer.
++    const nonce = randomBytes(16).toString("base64");
++    const escaped = authorizeUrl
++      .replace(/&/g, "&amp;")
++      .replace(/"/g, "&quot;")
++      .replace(/</g, "&lt;");
++    res.setHeader("Referrer-Policy", "origin");
++    res.setHeader(
++      "Content-Security-Policy",
++      `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`,
++    );
++    return res
++      .type("html")
++      .send(
++        `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="origin"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in to Day Scholars</title></head><body><p>Continuing to IIT Delhi sign-in…</p><a href="${escaped}">Continue to IIT Delhi</a><script nonce="${nonce}">window.location.replace(${JSON.stringify(authorizeUrl).replace(/</g, "\\u003c")})</script></body></html>`,
++      );
++  }
++  async function completeLogin(req, res, state) {
++    headers(res);
++    const token = req.cookies?.[FLOW_COOKIE];
++    const hash = isToken(token) ? digest(token) : "";
++    const flow = pending.get(hash);
++    if (
++      !flow ||
++      flow.expiresAt <= now() ||
++      typeof state.flowId !== "string" ||
++      !/^[a-f0-9]{64}$/.test(state.flowId) ||
++      !timingSafeEqual(Buffer.from(hash), Buffer.from(state.flowId))
++    ) {
++      return failLogin(req, res, "expired");
++    }
++    pending.delete(hash); // Consume before token exchange, including on failed exchanges.
++    res.clearCookie(FLOW_COOKIE, options(FLOW_PATH));
++    if (
++      req.query.error ||
++      typeof req.query.code !== "string" ||
++      !req.query.code ||
++      req.query.code.length > 2048
++    ) {
++      return failLogin(
++        req,
++        res,
++        req.query.error === "access_denied" ? "cancelled" : "failed",
++      );
++    }
++    try {
++      const profile = await oauth.exchangeCode(req.query.code);
++      if (!profile || typeof profile.userId !== "string" || !profile.userId)
++        throw new Error("Missing verified identity");
++      prune(sessions);
++      if (sessions.size >= 20000) return failLogin(req, res, "busy");
++      const previous = req.cookies?.[SESSION_COOKIE];
++      if (isToken(previous)) sessions.delete(digest(previous));
++      const session = randomToken();
++      sessions.set(digest(session), { profile, expiresAt: now() + SESSION_MS });
++      res.cookie(SESSION_COOKIE, session, options(API_PATH, SESSION_MS));
++      return res.redirect(303, page);
++    } catch {
++      return failLogin(req, res);
++    }
++  }
++  function me(req, res) {
++    headers(res);
++    const token = req.cookies?.[SESSION_COOKIE];
++    const key = isToken(token) ? digest(token) : "";
++    const session = sessions.get(key);
++    if (!session || session.expiresAt <= now()) {
++      sessions.delete(key);
++      res.clearCookie(SESSION_COOKIE, options(API_PATH));
++      return res
++        .status(401)
++        .json({ message: "Please sign in with IIT Delhi." });
++    }
++    try {
++      return res.json({
++        ...records.lookup(session.profile),
++        expiresAt: new Date(session.expiresAt).toISOString(),
++      });
++    } catch {
++      // Do not let Nexus's generic error handler disclose file paths or student data.
++      return res
++        .status(503)
++        .json({
++          message:
++            "Hostel records are temporarily unavailable. Please try again later.",
++        });
++    }
++  }
++  function logout(req, res) {
++    headers(res);
++    if (
++      req.get("origin") !== site.origin ||
++      req.get("X-SAC-Request") !== "day-scholars"
++    ) {
++      return res
++        .status(403)
++        .json({
++          message:
++            "This request could not be verified. Refresh the page and try again.",
++        });
++    }
++    const token = req.cookies?.[SESSION_COOKIE];
++    if (isToken(token)) sessions.delete(digest(token));
++    res.clearCookie(SESSION_COOKIE, options(API_PATH));
++    return res.status(204).end();
++  }
++  return { startLogin, completeLogin, failLogin, hasPendingLogin, me, logout };
++}
++module.exports = {
++  createPortal,
++  SESSION_COOKIE,
++  FLOW_COOKIE,
++  SESSION_MS,
++  FLOW_MS,
++};
+diff --git a/backend/src/day-scholars/portal.test.cjs b/backend/src/day-scholars/portal.test.cjs
+new file mode 100644
+index 0000000..a7fd522
+--- /dev/null
++++ b/backend/src/day-scholars/portal.test.cjs
+@@ -0,0 +1,317 @@
++const { test } = require("node:test");
++const assert = require("node:assert/strict");
++const fs = require("node:fs");
++const os = require("node:os");
++const path = require("node:path");
++const express = require("express");
++const cookieParser = require("cookie-parser");
++const request = require("supertest");
++const {
++  createPortal,
++  SESSION_COOKIE,
++  FLOW_COOKIE,
++  SESSION_MS,
++  FLOW_MS,
++} = require("./portal");
++const { parseRecords, createRecordStore, resolveEntry } = require("./records");
++const PREFIX = "/nexus/api";
++const COOKIE_VALUE = /(?:^|;\s*)([^=]+)=([^;]*)/;
++const rows = [
++  ["2026CS10001", "Example Student", "Aravali (MARA)", 2026],
++  ["2025EE20002", "Another Student", "Kumaon (MKUM)", 2025],
++];
++const profile = {
++  userId: "cs1260001",
++  name: "Example Student",
++  uniqueIitdId: "2026CS10001",
++};
++function fixture(overrides = {}) {
++  let clock = Date.now();
++  let state;
++  let exchanges = 0;
++  const oauth = {
++    assertConfigured() {},
++    signState(payload) {
++      state = payload;
++      return "signed-state";
++    },
++    buildAuthorizeUrl(s) {
++      return `https://oauth2.iitd.ac.in/authorize.php?state=${s}&client_id=example`;
++    },
++    async exchangeCode() {
++      exchanges++;
++      return overrides.profile || profile;
++    },
++  };
++  const parsed = parseRecords(JSON.stringify(rows));
++  const records = {
++    lookup(p) {
++      const entry = resolveEntry(p);
++      const record = parsed.records.get(entry) || null;
++      return {
++        status: !entry
++          ? "identity_unavailable"
++          : record
++            ? "matched"
++            : "not_found",
++        record,
++        identity: { kerberosId: p.userId, name: p.name },
++      };
++    },
++  };
++  const portal = createPortal({
++    oauth,
++    production: true,
++    records,
++    now: () => clock,
++    ...overrides,
++  });
++  const app = express();
++  app.use(cookieParser());
++  app.get(`${PREFIX}/auth/iitd/start`, portal.startLogin);
++  app.get(`${PREFIX}/auth/iitd/callback`, (req, res) =>
++    portal.completeLogin(req, res, state),
++  );
++  app.get(`${PREFIX}/day-scholars/me`, portal.me);
++  app.post(`${PREFIX}/day-scholars/logout`, portal.logout);
++  return {
++    app,
++    portal,
++    state: () => state,
++    exchanges: () => exchanges,
++    advance(ms) {
++      clock += ms;
++    },
++    setState(value) {
++      state = value;
++    },
++  };
++}
++function cookie(response, name) {
++  return response.headers["set-cookie"]
++    ?.find((c) => c.startsWith(`${name}=`))
++    ?.match(COOKIE_VALUE)?.[0]
++    .split(";")[0];
++}
++async function login(f) {
++  const start = await request(f.app).get(`${PREFIX}/auth/iitd/start`);
++  const flow = cookie(start, FLOW_COOKIE);
++  const result = await request(f.app)
++    .get(`${PREFIX}/auth/iitd/callback?code=valid`)
++    .set("Cookie", flow);
++  assert.equal(result.status, 303);
++  assert.equal(result.headers.location, "https://sac.iitd.ac.in/day-scholars");
++  return { flow, session: cookie(result, SESSION_COOKIE), result };
++}
++
++test("entry identity uses verified fields and handles Kerberos/year conversion", () => {
++  assert.equal(resolveEntry({ userId: "cs1260001" }), "2026CS10001");
++  assert.equal(resolveEntry({ userId: " ESZ268285 " }), "2026ESZ8285");
++  assert.equal(
++    resolveEntry({ userId: "cs1260001", uniqueIitdId: "2025EE20002" }),
++    null,
++  );
++  assert.equal(
++    resolveEntry({
++      userId: "staff",
++      name: "Example Student",
++      email: "cs1260001@iitd.ac.in",
++    }),
++    null,
++  );
++  assert.equal(
++    resolveEntry({ userId: "staff", uniqueIitdId: "2026CS10001" }),
++    "2026CS10001",
++  );
++});
++test("rejects duplicate, malformed, empty, and inconsistent datasets", () => {
++  for (const data of [
++    [],
++    [rows[0], rows[0]],
++    [["bad", "Name", "Hostel", 2026]],
++    [["2026CS10001", "Name", "Hostel", 2025]],
++    [["2026CS10001", "", "Hostel", 2026]],
++    {},
++  ]) {
++    assert.throws(() => parseRecords(JSON.stringify(data)));
++  }
++});
++test("private store returns only the resolved student's record", () => {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sac-ds-test-"));
++  try {
++    const file = path.join(dir, "records.json");
++    fs.writeFileSync(file, JSON.stringify(rows));
++    const result = createRecordStore(file).lookup(profile);
++    assert.equal(result.record.entryNumber, "2026CS10001");
++    assert.equal(result.record.hostel, "Aravali");
++    assert.equal(result.record.hostelCode, "MARA");
++    assert.ok(!JSON.stringify(result).includes("Another Student"));
++  } finally {
++    fs.rmSync(dir, { recursive: true });
++  }
++});
++test("unauthenticated, forged, and expired session cookies cannot read records", async () => {
++  const f = fixture();
++  for (const cookies of [
++    null,
++    `${SESSION_COOKIE}=${"a".repeat(64)}`,
++    `${SESSION_COOKIE}=bad`,
++  ]) {
++    let req = request(f.app).get(`${PREFIX}/day-scholars/me`);
++    if (cookies) req = req.set("Cookie", cookies);
++    const res = await req;
++    assert.equal(res.status, 401);
++    assert.match(res.headers["cache-control"], /no-store/);
++    assert.ok(!res.text.includes(rows[0][0]));
++  }
++  const { session } = await login(f);
++  f.advance(SESSION_MS + 1);
++  assert.equal(
++    (
++      await request(f.app)
++        .get(`${PREFIX}/day-scholars/me`)
++        .set("Cookie", session)
++    ).status,
++    401,
++  );
++});
++test("login preserves the approved callback and binds state to the initiating browser", async () => {
++  const f = fixture();
++  const start = await request(f.app).get(`${PREFIX}/auth/iitd/start`);
++  assert.equal(f.state().purpose, "day-scholars");
++  assert.equal(start.headers["referrer-policy"], "origin");
++  assert.match(
++    start.headers["content-security-policy"],
++    /frame-ancestors 'none'/,
++  );
++  assert.match(start.headers["set-cookie"][0], /HttpOnly/);
++  assert.match(start.headers["set-cookie"][0], /Secure/);
++  assert.match(start.headers["set-cookie"][0], /SameSite=Lax/);
++  const flow = cookie(start, FLOW_COOKIE);
++  const other = await request(f.app).get(
++    `${PREFIX}/auth/iitd/callback?code=stolen`,
++  );
++  assert.match(other.headers.location, /login=expired/);
++  assert.equal(f.exchanges(), 0);
++  const valid = await request(f.app)
++    .get(`${PREFIX}/auth/iitd/callback?code=valid`)
++    .set("Cookie", flow);
++  assert.equal(valid.headers.location, "https://sac.iitd.ac.in/day-scholars");
++  const replay = await request(f.app)
++    .get(`${PREFIX}/auth/iitd/callback?code=replay`)
++    .set("Cookie", flow);
++  assert.match(replay.headers.location, /login=expired/);
++  assert.equal(f.exchanges(), 1);
++});
++test("expired and tampered login states never exchange a code", async () => {
++  for (const variant of ["expired", "tampered"]) {
++    const f = fixture();
++    const start = await request(f.app).get(`${PREFIX}/auth/iitd/start`);
++    if (variant === "expired") f.advance(FLOW_MS + 1);
++    else f.setState({ purpose: "day-scholars", flowId: "a".repeat(64) });
++    const result = await request(f.app)
++      .get(`${PREFIX}/auth/iitd/callback?code=valid`)
++      .set("Cookie", cookie(start, FLOW_COOKIE));
++    assert.match(result.headers.location, /login=expired/);
++    assert.equal(f.exchanges(), 0);
++  }
++});
++test("IITD cancellation returns to the Day Scholars page without exchanging a code", async () => {
++  const f = fixture();
++  const start = await request(f.app).get(`${PREFIX}/auth/iitd/start`);
++  const result = await request(f.app)
++    .get(`${PREFIX}/auth/iitd/callback?error=access_denied`)
++    .set("Cookie", cookie(start, FLOW_COOKIE));
++  assert.match(result.headers.location, /login=cancelled/);
++  assert.equal(f.exchanges(), 0);
++});
++test("a student cannot select another entry through query parameters", async () => {
++  const f = fixture();
++  const { session } = await login(f);
++  const result = await request(f.app)
++    .get(`${PREFIX}/day-scholars/me?entryNumber=2025EE20002&userId=ee2250002`)
++    .set("Cookie", session);
++  assert.equal(result.status, 200);
++  assert.equal(result.body.record.entryNumber, "2026CS10001");
++  assert.ok(!result.text.includes("Another Student"));
++  assert.equal(
++    (
++      await request(f.app)
++        .get(`${PREFIX}/day-scholars/2025EE20002`)
++        .set("Cookie", session)
++    ).status,
++    404,
++  );
++});
++test("missing and unresolvable records return signed-in guidance, not another student's data", async () => {
++  for (const [p, status] of [
++    [{ userId: "cs1269999", name: "Missing" }, "not_found"],
++    [{ userId: "faculty", name: "Faculty" }, "identity_unavailable"],
++  ]) {
++    const f = fixture({ profile: p });
++    const { session } = await login(f);
++    const res = await request(f.app)
++      .get(`${PREFIX}/day-scholars/me`)
++      .set("Cookie", session);
++    assert.equal(res.status, 200);
++    assert.equal(res.body.status, status);
++    assert.equal(res.body.record, null);
++  }
++});
++test("logout requires same-origin intent and revokes the session server-side", async () => {
++  const f = fixture();
++  const { session } = await login(f);
++  const endpoint = `${PREFIX}/day-scholars/logout`;
++  for (const origin of [
++    null,
++    "https://attacker.example",
++    "https://sac.iitd.ac.in",
++  ]) {
++    let req = request(f.app).post(endpoint).set("Cookie", session);
++    if (origin) req = req.set("Origin", origin);
++    assert.equal((await req).status, 403);
++  }
++  assert.equal(
++    (
++      await request(f.app)
++        .get(`${PREFIX}/day-scholars/me`)
++        .set("Cookie", session)
++    ).status,
++    200,
++  );
++  const logout = await request(f.app)
++    .post(endpoint)
++    .set("Cookie", session)
++    .set("Origin", "https://sac.iitd.ac.in")
++    .set("X-SAC-Request", "day-scholars");
++  assert.equal(logout.status, 204);
++  assert.equal(
++    (
++      await request(f.app)
++        .get(`${PREFIX}/day-scholars/me`)
++        .set("Cookie", session)
++    ).status,
++    401,
++  );
++  assert.ok(
++    logout.headers["set-cookie"].every(
++      (c) => !c.startsWith("token=") && !c.startsWith("iitd_identity="),
++    ),
++  );
++});
++test("data file errors return a generic service error without sensitive paths", async () => {
++  const f = fixture({
++    records: {
++      lookup() {
++        throw new Error("/private/secret/records.json");
++      },
++    },
++  });
++  const { session } = await login(f);
++  const res = await request(f.app)
++    .get(`${PREFIX}/day-scholars/me`)
++    .set("Cookie", session);
++  assert.equal(res.status, 503);
++  assert.ok(!res.text.includes("/private/"));
++  assert.ok(!res.text.includes("stack"));
++});
+diff --git a/backend/src/day-scholars/records.js b/backend/src/day-scholars/records.js
+new file mode 100644
+index 0000000..825ade6
+--- /dev/null
++++ b/backend/src/day-scholars/records.js
+@@ -0,0 +1,107 @@
++const fs = require("node:fs");
++const path = require("node:path");
++const { createHash } = require("node:crypto");
++
++const ENTRY = /^(20\d{2})([A-Z]{2}[A-Z0-9])(\d{4})$/;
++
++function canonicalEntry(value) {
++  const entry = String(value || "")
++    .trim()
++    .toUpperCase();
++  return ENTRY.test(entry) ? entry : null;
++}
++
++function entryFromKerberos(value) {
++  const kerberos = String(value || "")
++    .trim()
++    .toUpperCase();
++  const full = canonicalEntry(kerberos);
++  if (full) return full;
++  const match = /^([A-Z]{2}[A-Z0-9])(\d{2})(\d{4})$/.exec(kerberos);
++  return match ? canonicalEntry(`20${match[2]}${match[1]}${match[3]}`) : null;
++}
++
++function resolveEntry(profile) {
++  // Only verified OAuth fields are accepted, never names or request parameters.
++  const unique = canonicalEntry(profile.uniqueIitdId);
++  const kerberos = entryFromKerberos(profile.userId);
++  if (unique && kerberos && unique !== kerberos) return null;
++  return unique || kerberos;
++}
++
++function parseRecords(raw) {
++  const rows = JSON.parse(raw);
++  if (!Array.isArray(rows) || rows.length === 0)
++    throw new Error("Invalid allocation list");
++  const records = new Map();
++  for (const row of rows) {
++    if (!Array.isArray(row) || row.length !== 4)
++      throw new Error("Invalid allocation row");
++    const [entry, name, hostel, year] = row;
++    const entryNumber = canonicalEntry(entry);
++    if (
++      !entryNumber ||
++      typeof name !== "string" ||
++      !name.trim() ||
++      typeof hostel !== "string" ||
++      !hostel.trim() ||
++      String(year) !== entryNumber.slice(0, 4) ||
++      records.has(entryNumber)
++    ) {
++      throw new Error("Invalid or duplicate allocation record");
++    }
++    const match = /^(.+?)\s*\(([A-Z0-9]+)\)$/.exec(hostel.trim());
++    records.set(
++      entryNumber,
++      Object.freeze({
++        entryNumber,
++        name: name.trim(),
++        entryYear: String(year),
++        hostel: match ? match[1] : hostel.trim(),
++        hostelCode: match ? match[2] : null,
++      }),
++    );
++  }
++  return {
++    records,
++    version: createHash("sha256").update(raw).digest("hex").slice(0, 12),
++  };
++}
++
++function createRecordStore(
++  filename = process.env.DAYSCHOLARS_DATA_FILE ||
++    path.join(__dirname, "../../private/day-scholars.json"),
++) {
++  let snapshot;
++  return {
++    lookup(profile) {
++      // The file stays outside static roots; restart the service after replacing it.
++      if (!snapshot) snapshot = parseRecords(fs.readFileSync(filename, "utf8"));
++      const entryNumber = resolveEntry(profile);
++      const record = entryNumber
++        ? snapshot.records.get(entryNumber) || null
++        : null;
++      return {
++        status: !entryNumber
++          ? "identity_unavailable"
++          : record
++            ? "matched"
++            : "not_found",
++        identity: {
++          name: String(profile.name || ""),
++          kerberosId: String(profile.userId || ""),
++        },
++        record,
++        dataVersion: snapshot.version,
++      };
++    },
++  };
++}
++
++module.exports = {
++  canonicalEntry,
++  entryFromKerberos,
++  resolveEntry,
++  parseRecords,
++  createRecordStore,
++};
+diff --git a/backend/src/routes/day-scholars.routes.js b/backend/src/routes/day-scholars.routes.js
+new file mode 100644
+index 0000000..a2c98d9
+--- /dev/null
++++ b/backend/src/routes/day-scholars.routes.js
+@@ -0,0 +1,14 @@
++const router = require("express").Router();
++const { rateLimit } = require("express-rate-limit");
++const portal = require("../day-scholars");
++router.use(
++  rateLimit({
++    windowMs: 60 * 1000,
++    limit: 120,
++    standardHeaders: true,
++    legacyHeaders: false,
++  }),
++);
++router.get("/me", portal.me);
++router.post("/logout", portal.logout);
++module.exports = router;
+diff --git a/backend/src/routes/index.js b/backend/src/routes/index.js
+index 49c4c8b..23513b6 100644
+--- a/backend/src/routes/index.js
++++ b/backend/src/routes/index.js
+@@ -27,6 +27,7 @@ router.get("/health", (req, res) => {
+   });
+ });
+ 
++router.use("/day-scholars", require("./day-scholars.routes"));
+ router.use("/public", publicRoutes);
+ router.use("/directory", directoryRoutes);
+ router.use("/auth", authRoutes);
