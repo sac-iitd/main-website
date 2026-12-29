@@ -126,7 +126,7 @@ function Home() {
       </section>
 
       {/* Vindhyachal Night Canteen Notice */}
-      <section className="px-4 my-10 w-100% md:py-1 md:px-5 lg:py-2 lg:px-20 flex flex-col justify-center items-center">
+      <section id="vindhyachal-rfp" className="scroll-mt-28 px-4 my-10 w-100% md:py-1 md:px-5 lg:py-2 lg:px-20 flex flex-col justify-center items-center">
         <div
           className="shadow-lg rounded-xl overflow-hidden w-100% md:w-[80vw] lg:w-[60vw] border-t-4 border-[#FFD700]"
           style={{ backgroundColor: "var(--card-bg)", color: "var(--text-color-secondary)" }}
@@ -143,7 +143,7 @@ function Home() {
               </div>
               <div className="flex items-center gap-2 bg-[#FFD700] text-[#26282c] rounded-full px-4 py-2 text-sm md:text-base font-semibold whitespace-nowrap shrink-0">
                 <CalendarClock className="w-4 h-4 md:w-5 md:h-5" />
-                Apply by 29 Oct 2026, 5 PM
+                Apply by 7 Jan 2027
               </div>
             </div>
 
@@ -162,6 +162,17 @@ function Home() {
               arsa@admin.iitd.ac.in.
             </p>
 
+            <div className="mb-6 rounded-lg border border-[#FFD700]/40 bg-[#FFD700]/10 px-4 py-4" role="note" aria-label="RFP deadline extension">
+              <h3 className="font-semibold text-[#FFD700] mb-2">Deadline extended</h3>
+              <p className="text-sm md:text-base leading-relaxed">
+                With reference to RFP No. 03 dated 9 December 2026, the last date
+                for submission of proposals has been extended to{" "}
+                <strong><time dateTime="2027-01-07">7 January 2027</time></strong>.
+                The extended RFP is available below alongside the original RFP
+                and application form.
+              </p>
+            </div>
+
             <div className="flex flex-col sm:flex-row flex-wrap gap-3 mb-6">
               <a
                 href="https://drive.google.com/file/d/1rcTSNypXC-rn6JIXgLV2TlchNnEhBp10/view?usp=sharing"
@@ -171,6 +182,15 @@ function Home() {
               >
                 <FileText className="w-4 h-4 md:w-5 md:h-5" />
                 View RFP &amp; Application Form
+              </a>
+              <a
+                href="https://drive.google.com/file/d/1Rkb6fA039-xu-VYu35VvV54X46MwcLlU/view?usp=sharing"
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 font-semibold border border-[#FFD700] text-[#FFD700] hover:bg-[#FFD700] hover:text-[#26282c] transition"
+              >
+                <FileText className="w-4 h-4 md:w-5 md:h-5" />
+                View Extended RFP
               </a>
               <a
                 href="mailto:arsa@admin.iitd.ac.in"
